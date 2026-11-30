@@ -1,34 +1,13 @@
-/* Serve decrypted preview files from Cache Storage. */
-const CACHE = 'unlocked-v1';
-
-self.addEventListener('install', (event) => {
-  self.skipWaiting();
-});
-
-self.addEventListener('activate', (event) => {
-  event.waitUntil(self.clients.claim());
-});
-
-self.addEventListener('fetch', (event) => {
-  const req = event.request;
-  if (req.method !== 'GET') return;
-  const url = new URL(req.url);
-  if (url.origin !== self.location.origin) return;
-
-  event.respondWith((async () => {
-    const cache = await caches.open(CACHE);
-    const scope = new URL('./', self.registration.scope);
-    let path = url.pathname;
-    const basePath = scope.pathname; // e.g. /repo-name/
-    if (path === basePath || path === basePath.slice(0, -1)) {
-      path = basePath + 'index.html';
-    } else if (path.endsWith('/')) {
-      path = path + 'index.html';
-    }
-    const lookup = new URL(path, url.origin);
-    let res = await cache.match(lookup, { ignoreSearch: true });
-    if (!res) res = await cache.match(req, { ignoreSearch: true });
-    if (res) return res;
-    return fetch(req);
+/* Previous preview builds used a service worker to serve decrypted files.
+   That path broke Web Audio on iPhone; new builds use a blob iframe instead.
+   This file unregisters itself if an old client still has it installed. */
+self.addEventListener('install', (e) => self.skipWaiting());
+self.addEventListener('activate', (e) => {
+  e.waitUntil((async () => {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((k) => caches.delete(k)));
+    await self.registration.unregister();
+    const clients = await self.clients.matchAll();
+    clients.forEach((c) => { try { c.navigate(c.url); } catch (err) {} });
   })());
 });
