@@ -140,22 +140,197 @@
     });
   }
 
-  function rewriteHtml(text, map) {
+  function rewriteHtml(text, fromFile, map) {
     return text.replace(/\b(src|href)=(['"])([^'"]+)\2/gi, (m, attr, q, url) => {
-      const path = resolvePath(url, 'index.html');
+      const path = resolvePath(url, fromFile || 'index.html');
       if (path && map[path]) return attr + '=' + q + map[path] + q;
       return m;
     });
   }
 
+  // Hook injected into each packed HTML page. innerHTML/parser-created
+  // <img src="…"> bypasses a patched HTMLImageElement.src setter, so
+  // relative scan URLs were resolving against the blob: base and 404ing.
+  // MutationObserver + setAttribute/innerHTML hooks rewrite those to blob URLs.
+  function hookImpl() {
+    var map = window.__PAE_MAP || {};
+    function lookup(u) {
+      if (!u) return null;
+      var s = String(u);
+      if (/^(blob:|data:|mailto:|javascript:|tel:)/i.test(s)) return null;
+      var path = s.split('?')[0].split('#')[0];
+      if (path.indexOf('./') === 0) path = path.slice(2);
+      if (path.charAt(0) === '/') path = path.slice(1);
+      if (map[path]) return map[path];
+      try {
+        if (/^https?:/i.test(s)) {
+          path = new URL(s).pathname.replace(/^\//, '');
+          if (map[path]) return map[path];
+        }
+      } catch (e) {}
+      var keys = Object.keys(map);
+      for (var i = 0; i < keys.length; i++) {
+        var k = keys[i];
+        if (s === k || path === k) return map[k];
+        if (s.endsWith('/' + k) || path.endsWith('/' + k) || s.endsWith(k) || path.endsWith(k)) return map[k];
+      }
+      return null;
+    }
+    function hashOf(v) {
+      var s = String(v);
+      var i = s.indexOf('#');
+      return i >= 0 ? s.slice(i) : '';
+    }
+    function rewriteSrcset(v) {
+      return String(v).split(',').map(function (part) {
+        var bits = part.trim().split(/\s+/);
+        var b = lookup(bits[0]);
+        if (b) bits[0] = b;
+        return bits.join(' ');
+      }).join(', ');
+    }
+    var _fetch = window.fetch;
+    window.fetch = function (input, init) {
+      var u = typeof input === 'string' ? input : (input && input.url);
+      var b = lookup(u);
+      if (b) {
+        if (typeof input === 'string') return _fetch(b, init);
+        try { return _fetch(new Request(b, input), init); } catch (e) { return _fetch(b, init); }
+      }
+      return _fetch.apply(this, arguments);
+    };
+    var _open = XMLHttpRequest.prototype.open;
+    XMLHttpRequest.prototype.open = function (method, url) {
+      var b = lookup(url);
+      return _open.call(this, method, b || url, arguments[2], arguments[3], arguments[4]);
+    };
+    function patchSrc(proto) {
+      var desc = Object.getOwnPropertyDescriptor(proto, 'src');
+      if (desc && desc.set) {
+        Object.defineProperty(proto, 'src', {
+          configurable: true,
+          enumerable: true,
+          get: desc.get,
+          set: function (v) { desc.set.call(this, lookup(v) || v); }
+        });
+      }
+    }
+    patchSrc(HTMLImageElement.prototype);
+    if (window.HTMLAudioElement) patchSrc(HTMLAudioElement.prototype);
+    if (window.HTMLVideoElement) patchSrc(HTMLVideoElement.prototype);
+    if (window.HTMLSourceElement) patchSrc(HTMLSourceElement.prototype);
+    if (window.HTMLScriptElement) patchSrc(HTMLScriptElement.prototype);
+    var _sa = Element.prototype.setAttribute;
+    Element.prototype.setAttribute = function (name, value) {
+      var n = String(name).toLowerCase();
+      if (n === 'src' || n === 'href' || n === 'poster') {
+        var b = lookup(value);
+        if (b) value = b + hashOf(value);
+      } else if (n === 'srcset') {
+        value = rewriteSrcset(value);
+      }
+      return _sa.call(this, name, value);
+    };
+    function rewriteEl(el) {
+      if (!el || el.nodeType !== 1 || !el.getAttribute) return;
+      ['src', 'href', 'poster'].forEach(function (attr) {
+        var v = el.getAttribute(attr);
+        if (!v) return;
+        var b = lookup(v);
+        if (b) _sa.call(el, attr, b + hashOf(v));
+      });
+      var ss = el.getAttribute('srcset');
+      if (ss) {
+        var next = rewriteSrcset(ss);
+        if (next !== ss) _sa.call(el, 'srcset', next);
+      }
+    }
+    function rewriteTree(root) {
+      if (!root) return;
+      if (root.nodeType === 1) rewriteEl(root);
+      if (root.querySelectorAll) {
+        var list = root.querySelectorAll('[src],[href],[poster],[srcset]');
+        for (var i = 0; i < list.length; i++) rewriteEl(list[i]);
+      }
+    }
+    var ih = Object.getOwnPropertyDescriptor(Element.prototype, 'innerHTML');
+    if (ih && ih.set) {
+      Object.defineProperty(Element.prototype, 'innerHTML', {
+        configurable: true,
+        enumerable: true,
+        get: ih.get,
+        set: function (v) { ih.set.call(this, v); rewriteTree(this); }
+      });
+    }
+    var mo = new MutationObserver(function (muts) {
+      for (var i = 0; i < muts.length; i++) {
+        var m = muts[i];
+        if (m.type === 'attributes') rewriteEl(m.target);
+        var nodes = m.addedNodes;
+        for (var j = 0; j < nodes.length; j++) rewriteTree(nodes[j]);
+      }
+    });
+    var root = document.documentElement || document;
+    mo.observe(root, {
+      subtree: true,
+      childList: true,
+      attributes: true,
+      attributeFilter: ['src', 'href', 'poster', 'srcset']
+    });
+    rewriteTree(root);
+    function scrollToHash() {
+      var h = location.hash;
+      if (!h || h.length < 2) return;
+      var id;
+      try { id = decodeURIComponent(h.slice(1)); } catch (e) { id = h.slice(1); }
+      var el = document.getElementById(id);
+      if (el) el.scrollIntoView();
+    }
+    if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', scrollToHash);
+    else scrollToHash();
+    window.addEventListener('load', scrollToHash);
+    document.addEventListener('click', function (ev) {
+      var a = ev.target && ev.target.closest && ev.target.closest('a');
+      if (!a) return;
+      if (ev.button > 0 || ev.metaKey || ev.ctrlKey || ev.shiftKey || ev.altKey) return;
+      var href = a.getAttribute('href');
+      if (!href) return;
+      if (/^(mailto:|javascript:|tel:)/i.test(href)) return;
+      if (/^https?:/i.test(href)) return;
+      if (href.charAt(0) === '#' && !a.getAttribute('data-page')) return;
+      var hash = a.getAttribute('data-hash') || '';
+      if (!hash && href.indexOf('#') >= 0) hash = '#' + href.split('#').slice(1).join('#');
+      var path = a.getAttribute('data-page');
+      if (path) {
+        path = path.split('?')[0].split('#')[0];
+        if (path.indexOf('./') === 0) path = path.slice(2);
+        if (path.charAt(0) === '/') path = path.slice(1);
+      } else {
+        var raw = href.split('?')[0].split('#')[0];
+        if (raw.indexOf('./') === 0) raw = raw.slice(2);
+        if (map[raw]) path = raw;
+        else if (/^blob:/i.test(href)) {
+          var base = href.split('#')[0].split('?')[0];
+          path = (window.__blobName && window.__blobName[base]) || null;
+        } else if (raw.length >= 5 && raw.slice(-5) === '.html') path = raw;
+      }
+      // HTML pages are opened by the parent (live map). The hook's map is
+      // snapshotted before HTML blobs are created, so do not require map[path] here.
+      var isPage = !!(path && path.length >= 5 && path.slice(-5) === '.html');
+      if (isPage) {
+        ev.preventDefault();
+        try { window.parent.postMessage({ type: 'pae-go', path: path, hash: hash }, '*'); } catch (err) {}
+      } else if (!/^blob:|^data:/i.test(href)) {
+        var b = lookup(href);
+        if (b) { ev.preventDefault(); a.href = b + hash; }
+      }
+    }, true);
+  }
+
   function hookScript(map, blobName) {
-    return '<script>(function(){var map=' + JSON.stringify(map) +
-      ';var names=' + JSON.stringify(blobName) +
-      ';window.__blobName=names;function lookup(u){if(!u)return null;var s=String(u);if(/^blob:|^data:/i.test(s))return null;var path=s.split("?")[0].split("#")[0].replace(/^\\.\\//,"");if(map[path])return map[path];try{path=new URL(s,document.baseURI).pathname.replace(/^\\//,"");}catch(e){}if(map[path])return map[path];var keys=Object.keys(map);for(var i=0;i<keys.length;i++){if(s.endsWith(keys[i])||path.endsWith(keys[i]))return map[keys[i]];}return null;}' +
-      'var _fetch=window.fetch;window.fetch=function(input,init){var u=typeof input==="string"?input:(input&&input.url);var b=lookup(u);if(b)return _fetch(b,init);return _fetch.apply(this,arguments);};' +
-      'var _open=XMLHttpRequest.prototype.open;XMLHttpRequest.prototype.open=function(method,url){var b=lookup(url);return _open.call(this,method,b||url,arguments[2],arguments[3],arguments[4]);};' +
-      'var desc=Object.getOwnPropertyDescriptor(HTMLImageElement.prototype,"src");if(desc&&desc.set){Object.defineProperty(HTMLImageElement.prototype,"src",{configurable:true,enumerable:true,get:desc.get,set:function(v){desc.set.call(this,lookup(v)||v);}});}' +
-      '})();<\/script>';
+    return '<script>(function(){window.__PAE_MAP=' + JSON.stringify(map) +
+      ';window.__blobName=' + JSON.stringify(blobName) +
+      ';(' + hookImpl.toString() + ')();})();<\/script>';
   }
 
   function textFrom(bytes) {
@@ -192,14 +367,45 @@
       put(path, byPath[path].bytes);
     });
 
-    const index = byPath['index.html'];
-    if (!index) throw new Error('no index');
-    let html = rewriteHtml(textFrom(index.bytes), map);
     const hook = hookScript(map, blobName);
-    if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => m + hook);
-    else html = hook + html;
-    const pageUrl = URL.createObjectURL(new Blob([html], { type: 'text/html; charset=utf-8' }));
-    frame.src = pageUrl;
+    Object.keys(byPath).forEach((path) => {
+      if (!path.endsWith('.html')) return;
+      let html = rewriteHtml(textFrom(byPath[path].bytes), path, map);
+      if (/<head[^>]*>/i.test(html)) html = html.replace(/<head[^>]*>/i, (m) => m + hook);
+      else html = hook + html;
+      if (!/<meta\s+name=["']robots["']/i.test(html)) {
+        html = html.replace(/<head[^>]*>/i, (m) => m + '\n  <meta name="robots" content="noindex, nofollow">');
+      }
+      put(path, new TextEncoder().encode(html), 'text/html; charset=utf-8');
+    });
+    const pageUrl = map['index.html'];
+    if (!pageUrl) throw new Error('no index');
+    function showPage(path, hash) {
+      const url = map[path];
+      if (!url) return;
+      let h = String(hash || '');
+      if (h && h.charAt(0) !== '#') h = '#' + h;
+      const onLoad = () => {
+        frame.removeEventListener('load', onLoad);
+        if (!h) return;
+        try {
+          const id = decodeURIComponent(h.slice(1));
+          const doc = frame.contentDocument;
+          const el = doc && id && doc.getElementById(id);
+          if (el) el.scrollIntoView();
+        } catch (err) {}
+      };
+      frame.addEventListener('load', onLoad);
+      frame.src = url + h;
+    }
+    window.addEventListener('message', (e) => {
+      if (e.source !== frame.contentWindow) return;
+      const d = e.data;
+      if (!d || d.type !== 'pae-go') return;
+      const path = String(d.path || '').replace(/^\.\//, '').replace(/^\//, '');
+      if (map[path]) showPage(path, d.hash || '');
+    });
+    showPage('index.html', '');
     document.body.classList.add('is-open');
   }
 
